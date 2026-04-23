@@ -18,6 +18,11 @@ ifeq ($(ORIG_COMPILER),1)
     CC := $(QEMU_IRIX) -L tools/ido5.3_compiler tools/ido5.3_compiler/usr/bin/cc
 else
     CC := tools/ido5.3_recomp/cc
+    ifeq (,$(filter setup,$(MAKECMDGOALS)))
+        ifeq (, $(wildcard $(CC)))
+            $(error $(CC) not found, you can download it with `make setup`)
+        endif
+    endif
 endif
 
 OBJCOPY := $(CROSS)objcopy
@@ -34,6 +39,7 @@ $(shell mkdir -p build)
 
 .PHONY: all clean distclean setup $(TARGETS)
 all: $(BIN_FILES)
+	sha256sum -c checksums.sha256
 
 setup:
 	$(MAKE) -C tools
@@ -70,7 +76,7 @@ $(1): $(SOURCES)
 	$(CC) $(ASFLAGS) $(OPTFLAGS) $(DEFS) -c $$^ -o $$(@:.bin=.o)
 	@$(OBJDUMP) -drz $$(@:.bin=.o) > $$(@:.bin=.s)
 	@$(STRIP) -N dummy_symbol_ $$(@:.bin=.o)
-	$(LD) -T ipl.ld --defsym start=$(ADDRESS) $$(@:.bin=.o) -o $$(@:.bin=.elf)
+	$(LD) -T ipl.ld --defsym start=$(ADDRESS) $$(@:.bin=.o) -Map $$(@:.bin=.map) -o $$(@:.bin=.elf)
 	$(OBJCOPY) -O binary -j.text $$(@:.bin=.elf) $$@
 ifeq ($(COMPARE),1)
 	$$(if $$(wildcard $$(@F), $$(@F)), \
