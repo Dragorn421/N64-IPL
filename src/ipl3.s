@@ -73,14 +73,16 @@
 
 LEAF(ipl3_entry)
 .set noreorder
-    add     t1, sp, zero /* sp is somewhere in a stack at the end of IMEM */
+    add     t1, sp, zero /* sp is PHYS_TO_K1(SP_IMEM_END - 0xF), from IPL1 */
+
+    /* Decode and copy mangled_data to RSP IMEM */
 1:
-    lw      t0, -0xFF0(t1)
-    lw      t2, 0x44(t3) /* t3 = DMEM + 0x40, loads from 0xA4000088 */
+    lw      t0, -0xFF0(t1) /* load from PHYS_TO_K1(SP_IMEM_START + 4 * i) (IPL2 bytes are still in IMEM at this point) */
+    lw      t2, 0x44(t3) /* load from 0xA4000084 + 4 * i (t3 is initially PHYS_TO_K1(SP_DMEM_START) + 0x40, from IPL2) */
     xor     t2, t2, t0
-    sw      t2, -0xFF0(t1)
+    sw      t2, -0xFF0(t1) /* store to PHYS_TO_K1(SP_IMEM_START + 4 * i) */
     addi    t3, t3, 4
-    andi    t0, t0, 0xfff
+    andi    t0, t0, 0xFFF
     bnez    t0, 1b
      addi   t1, t1, 4
 
@@ -97,9 +99,34 @@ END(ipl3_entry)
 
 .word 0x00000000, 0x00000000
 
-/* 0xA4000088, used by above code */
-.word 0x7C1C97C0, 0x9B88F802, 0x05BC16E0, 0x71990080, 0x7511FE14, 0x7C9CB7C0, 0xCD391024, 0x2A2B4FFF
-.word 0x40113000, 0x0800046E, 0x3C0BA4B0, 0x01600008, 0x02F3B820
+.globl mangled_data
+mangled_data:
+/* 0xA4000084, used by above code */
+/* this is encoded RSP code; right column is ipl2_rom bytes, left column is RSP code as decoded by the above routine */
+/* spimdisasm disasmdis --endian big --instr-category rsp 401128001620FFFE2011112040910000201101E840910800409110001620FFFF4019ACC23A73046F3C0318321300000A3004B821 */
+                                               /* wait_dma:                                      */
+.word 0x40112800 ^ 0x3C0DBFC0 /* 0x7C1C97C0 */ /*     mfc0        $17, SP_DMA_FULL               */
+.word 0x1620FFFE ^ 0x8DA807FC /* 0x9B88F802 */ /*     bne         $17, $zero, wait_dma # . + 4 + (-0x2 << 2) */
+.word 0x20111120 ^ 0x25AD07C0 /* 0x05BC16E0 */ /*      addi       $17, $zero, 0x1120             */
+                                               /* Transfer 0x1F0 bytes from RAM @ 0x1E8 to IMEM+0x120 */
+                                               /* When this RSP code is eventually executed, IPL3 has been partially copied to RDRAM
+                                                  (specifically "block17s..pifipl3e to RAM @ 4", see below)
+                                                  RAM @ 0x1E8 corresponds to block17s + 0x1E4 = 0xA4000738
+                                                  RAM @ 0x1E8+0x1F0=0x3D8 corresponds to block17s + 0x3D4 = 0xA4000928
+                                                  this region includes unk_rsp_code!
+                                                */
+.word 0x40910000 ^ 0x31080080 /* 0x71990080 */ /*     mtc0        $17, SP_MEM_ADDR               */
+.word 0x201101E8 ^ 0x5500FFFC /* 0x7511FE14 */ /*     addi        $17, $zero, 0x1E8              */
+.word 0x40910800 ^ 0x3C0DBFC0 /* 0x7C9CB7C0 */ /*     mtc0        $17, SP_DRAM_ADDR              */
+.word 0x40911000 ^ 0x8DA80024 /* 0xCD391024 */ /*     mtc0        $17, SP_RD_LEN                 */
+                                               /* idle:                                          */
+.word 0x1620FFFF ^ 0x3C0BB000 /* 0x2A2B4FFF */ /*     bne         $17, $zero, idle # . + 4 + (-0x1 << 2) */
+                                               /* The following is garbage? */
+.word 0x4019ACC2 ^ 0x00089CC2 /* 0x40113000 */ /*      .word      0x4019ACC2 # mfc0        $25, $5 # 000004C2 <InstrIdType: RSP_COP0> */
+.word 0x3A73046F ^ 0x32730001 /* 0x0800046E */ /*     xori        $19, $19, 0x46F                */
+.word 0x3C031832 ^ 0x0008BC82 /* 0x3C0BA4B0 */ /*     lui         $3, 0x1832                     */
+.word 0x1300000A ^ 0x12600002 /* 0x01600008 */ /*     beq         $24, $zero, . + 4 + (0xA << 2) */
+.word 0x3004B821 ^ 0x32F70001 /* 0x02F3B820 */ /*      andi       $4, $zero, 0xB821              */
 
 .set reorder
 #endif /* IPL3_X105 */
@@ -625,7 +652,7 @@ pifipl3e:
     la      t2, PHYS_TO_K1(SP_DMEM_START)
     li      t3, 0xFFF00000
     li      t1, 0x100000
-    and     t2, t2, t3
+    and     t2, t2, t3 /* t2 = PHYS_TO_K1(SP_DMEM_START) */
 #ifdef IPL3_6101
     /* In the 6101 IPL3, these are physical addresses while in every other version they are KSEG1 addresses */
     la      t0, block17s-0xA0000000
@@ -652,7 +679,9 @@ pifipl3e:
     la      t1, PHYS_TO_K1(0)
 #endif
 
-    /* copy the rest of IPL3 to RDRAM */
+    /* copy the rest of IPL3 from DMEM to RDRAM */
+    /* For IPL3_X105: copy block17s..pifipl3e to RAM @ 4 */
+    /* For others: copy block17s..pifipl3e to RAM @ 0 */
 send2:
     lw      t5, (t0)
     sw      t5, (t1)
@@ -671,6 +700,8 @@ send2:
     /* jump to RDRAM */
     jr      t4
 
+.globl block17s
+/* IPL3_X105: DMEM @ 0x554 */
 block17s:
     /* the following was copied to RDRAM and jumped to */
     li      t3, PHYS_TO_K1(PI_DOM1_ADDR2)   /* cart base */
@@ -984,6 +1015,11 @@ END(ipl3)
 #ifdef IPL3_X105
 .set noreorder
 
+.globl unk_rsp_code
+/* Loaded into DMEM @ 0x7D4 by IPL2 as part of IPL3
+   then copied to RDRAM @ 0x284 by IPL3 (see "block17s..pifipl3e to RAM @ 4")
+   then copied to IMEM @ 0x1BC by RSP as part of DMA from RAM @ 0x1E8..0x3D8 to IMEM @ 0x120 (see mangled_data) */
+unk_rsp_code:
 /* This is RSP code */
                  /* start:                                      */
 .word 0x40083800 /*     mfc0        $8, SP_SEMAPHORE            */ /* acquire the semaphore */
